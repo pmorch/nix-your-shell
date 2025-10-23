@@ -35,6 +35,30 @@ fish` argument before launching the underlying command.
 Then, `nix-shell`, `nix develop`, and `nix shell` will use your shell instead
 of bash, unless overridden explicitly with a `--command` argument.
 
+### Optional: Fix interactive bash
+
+By default, `nix develop` environments include a minimal `bash` (without
+readline support) which causes issues if you run `bash` interactively. You'll
+see errors like `bind: command not found` and broken arrow keys. See
+[NixOS/nixpkgs#27126](https://github.com/NixOS/nixpkgs/issues/27126) and
+[this Discourse thread](https://discourse.nixos.org/t/interactive-bash-with-nix-develop-flake/15486).
+
+To fix this, use the `--fix-bash` flag:
+
+```zsh
+if command -v nix-your-shell > /dev/null; then
+  nix-your-shell --fix-bash zsh | source /dev/stdin
+fi
+```
+
+This prepends `bashInteractive` to `$PATH`, ensuring interactive bash features
+work correctly. The fix can be enabled or disabled per-invocation with:
+
+```sh
+NIX_YOUR_SHELL_FIX_BASH=0 nix develop  # disable
+NIX_YOUR_SHELL_FIX_BASH=1 nix develop  # enable
+```
+
 ### Fish
 
 Add to your `~/.config/fish/config.fish`:

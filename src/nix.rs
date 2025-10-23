@@ -1,3 +1,5 @@
+use camino::Utf8Path;
+
 /// Arguments to a `nix` invocation.
 #[derive(Debug)]
 pub struct NixArgs {
@@ -10,7 +12,8 @@ pub struct NixArgs {
 /// Transform arguments to a `nix` invocation to run the specified `command`.
 ///
 /// Only modifies `nix develop` and `nix shell` commands.
-pub fn transform_nix(args: Vec<String>, command: &str) -> NixArgs {
+/// If `bash_interactive_path` is provided, the command will be wrapped to prepend that path to $PATH.
+pub fn transform_nix(args: Vec<String>, command: &str, bash_interactive_path: Option<&Utf8Path>) -> NixArgs {
     let mut ret = Vec::with_capacity(args.len() + 2);
 
     let mut subcommand = None;
@@ -264,7 +267,21 @@ pub fn transform_nix(args: Vec<String>, command: &str) -> NixArgs {
     match subcommand.as_deref() {
         Some("develop") | Some("shell") => {
             ret.push("--command".into());
-            ret.push(command.into());
+
+            // If we have a bash_interactive_path, wrap the command to prepend it to PATH
+            // We need to use bashInteractive to run the wrapper, otherwise we'd use the minimal bash
+            if let Some(bash_path) = bash_interactive_path {
+                let bash_interactive_bin = format!("{}/bash", bash_path.as_str());
+                ret.push(bash_interactive_bin);
+                ret.push("-c".into());
+                ret.push(format!(
+                    "export PATH={}:$PATH && exec {}",
+                    bash_path.as_str(),
+                    command
+                ));
+            } else {
+                ret.push(command.into());
+            }
         }
 
         _ => {}
@@ -277,10 +294,30 @@ pub fn transform_nix(args: Vec<String>, command: &str) -> NixArgs {
 }
 
 /// Transform arguments to a `nix-shell` invocation to run the specified `command`.
-pub fn transform_nix_shell(args: Vec<String>, command: &str) -> Vec<String> {
-    let mut ret = Vec::with_capacity(args.len() + 2);
+/// If `bash_interactive_path` is provided, the command will be wrapped to prepend that path to $PATH.
+pub fn transform_nix_shell(args: Vec<String>, command: &str, bash_interactive_path: Option<&Utf8Path>) -> Vec<String> {
+    // Check if user already provided --command or --run
+    for arg in &args {
+        if arg == "--command" || arg == "--run" || arg == "--help" || arg == "--version" {
+            return args;
+        }
+    }
+
+    let mut ret = Vec::with_capacity(args.len() + 4);
     ret.push("--command".into());
-    ret.push(command.into());
+
+    // If we have a bash_interactive_path, wrap the command to prepend it to PATH
+    // Note: nix-shell already executes --command using bashInteractive, so we don't need
+    // to wrap it in "bash -c". We just need to export the variables and exec the command.
+    if let Some(bash_path) = bash_interactive_path {
+        ret.push(format!(
+            "export PATH={}:$PATH && exec {}",
+            bash_path.as_str(),
+            command
+        ));
+    } else {
+        ret.push(command.into());
+    }
 
     let mut i = 0;
     while i < args.len() {
@@ -341,15 +378,6 @@ pub fn transform_nix_shell(args: Vec<String>, command: &str) -> Vec<String> {
                 // Nothing to skip.
             }
 
-            "--command" | "--run"
-                | "--help"
-                | "--version"
-                => {
-                // We already have a command to run; don't add our own `--command {command}`
-                // arguments.
-                return args;
-            }
-
             _ => {
                 // Unknown argument, ignore.
             }
@@ -359,4 +387,151 @@ pub fn transform_nix_shell(args: Vec<String>, command: &str) -> Vec<String> {
     }
 
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transform_nix_develop_no_flags() {
+        let args = vec!["develop".to_string()];
+        let result = transform_nix(args, "zsh", None);
+
+        assert_eq!(result.subcommand, Some("develop".to_string()));
+        assert_eq!(result.args, vec!["develop", "--command", "zsh"]);
+    }
+
+    #[test]
+    fn test_transform_nix_develop_with_fix_bash() {
+        let args = vec!["develop".to_string()];
+        let bash_path = Utf8Path::new("/nix/store/test-bash/bin");
+        let result = transform_nix(args, "zsh", Some(bash_path));
+
+        assert_eq!(result.subcommand, Some("develop".to_string()));
+        assert_eq!(result.args.len(), 5);
+        assert_eq!(result.args[0], "develop");
+        assert_eq!(result.args[1], "--command");
+        assert_eq!(result.args[2], "/nix/store/test-bash/bin/bash");
+        assert_eq!(result.args[3], "-c");
+        assert_eq!(
+            result.args[4],
+            "export PATH=/nix/store/test-bash/bin:$PATH && exec zsh"
+        );
+    }
+
+    #[test]
+    fn test_transform_nix_shell_no_flags() {
+        let args = vec!["develop".to_string()];
+        let result = transform_nix(args, "fish", None);
+
+        assert_eq!(result.subcommand, Some("develop".to_string()));
+        assert_eq!(result.args, vec!["develop", "--command", "fish"]);
+    }
+
+    #[test]
+    fn test_transform_nix_preserves_args() {
+        let args = vec![
+            "develop".to_string(),
+            "--impure".to_string(),
+            ".#devShell".to_string(),
+        ];
+        let result = transform_nix(args, "zsh", None);
+
+        assert_eq!(result.subcommand, Some("develop".to_string()));
+        assert_eq!(
+            result.args,
+            vec!["develop", "--impure", ".#devShell", "--command", "zsh"]
+        );
+    }
+
+    #[test]
+    fn test_transform_nix_with_existing_command_returns_unchanged() {
+        let args = vec![
+            "develop".to_string(),
+            "--command".to_string(),
+            "bash".to_string(),
+        ];
+        let bash_path = Utf8Path::new("/nix/store/test-bash/bin");
+        let result = transform_nix(args.clone(), "zsh", Some(bash_path));
+
+        // Should return original args unchanged when --command is already present
+        assert_eq!(result.args, args);
+    }
+
+    #[test]
+    fn test_transform_nix_build_unchanged() {
+        let args = vec!["build".to_string(), ".#package".to_string()];
+        let bash_path = Utf8Path::new("/nix/store/test-bash/bin");
+        let result = transform_nix(args.clone(), "zsh", Some(bash_path));
+
+        // build command should not be transformed
+        assert_eq!(result.args, args);
+        assert_eq!(result.subcommand, Some("build".to_string()));
+    }
+
+    #[test]
+    fn test_transform_nix_shell_command_no_flags() {
+        let args = vec![];
+        let result = transform_nix_shell(args, "zsh", None);
+
+        assert_eq!(result, vec!["--command", "zsh"]);
+    }
+
+    #[test]
+    fn test_transform_nix_shell_command_with_fix_bash() {
+        let args = vec![];
+        let bash_path = Utf8Path::new("/nix/store/test-bash/bin");
+        let result = transform_nix_shell(args, "zsh", Some(bash_path));
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0], "--command");
+        assert_eq!(result[1], "export PATH=/nix/store/test-bash/bin:$PATH && exec zsh");
+    }
+
+    #[test]
+    fn test_transform_nix_shell_command_preserves_args() {
+        let args = vec![
+            "--pure".to_string(),
+            "-p".to_string(),
+            "hello".to_string(),
+        ];
+        let result = transform_nix_shell(args, "fish", None);
+
+        assert_eq!(
+            result,
+            vec!["--command", "fish", "--pure", "-p", "hello"]
+        );
+    }
+
+    #[test]
+    fn test_transform_nix_shell_command_with_existing_command_returns_unchanged() {
+        let args = vec![
+            "--command".to_string(),
+            "bash".to_string(),
+            "-c".to_string(),
+            "echo test".to_string(),
+        ];
+        let bash_path = Utf8Path::new("/nix/store/test-bash/bin");
+        let result = transform_nix_shell(args.clone(), "zsh", Some(bash_path));
+
+        // Should return original args unchanged when --command is already present
+        assert_eq!(result, args);
+    }
+
+    #[test]
+    fn test_transform_nix_shell_command_with_packages() {
+        let args = vec![
+            "-p".to_string(),
+            "tmux".to_string(),
+        ];
+        let bash_path = Utf8Path::new("/nix/store/test-bash/bin");
+        let result = transform_nix_shell(args, "zsh", Some(bash_path));
+
+        assert_eq!(result.len(), 4);
+        assert_eq!(result[0], "--command");
+        assert_eq!(result[1], "export PATH=/nix/store/test-bash/bin:$PATH && exec zsh");
+        assert_eq!(result[2], "-p");
+        assert_eq!(result[3], "tmux");
+    }
 }

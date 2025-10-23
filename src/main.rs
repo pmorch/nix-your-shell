@@ -54,6 +54,13 @@ pub struct Opts {
     #[arg(long)]
     nom: bool,
 
+    /// Fix bash by prepending bashInteractive to PATH in nix shells.
+    ///
+    /// This ensures that running `bash` in a nix develop environment uses interactive bash
+    /// with readline support, rather than the minimal bash from stdenv.
+    #[arg(long)]
+    fix_bash: bool,
+
     /// The shell to use for wrapped commands and the shell environment.
     /// This can be an executable name like `fish` or the path to an executable like
     /// `/opt/homebrew/bin/fish`.
@@ -126,7 +133,16 @@ fn main() -> miette::Result<()> {
                 } else {
                     "nix-your-shell"
                 },
-                extra_args => if opts.nom { vec!["--nom"] } else { vec![] },
+                extra_args => {
+                    let mut args = vec![];
+                    if opts.nom {
+                        args.push("--nom");
+                    }
+                    if opts.fix_bash {
+                        args.push("--fix-bash");
+                    }
+                    args
+                },
                 shell => shell.path.as_str(),
             );
 
@@ -135,7 +151,25 @@ fn main() -> miette::Result<()> {
         }
 
         Command::NixShell { args } => {
-            let new_args = nix::transform_nix_shell(args, shell.path.as_str());
+            // Check env var first (allows override), then fall back to flag
+            let should_fix_bash = std::env::var("NIX_YOUR_SHELL_FIX_BASH")
+                .map(|v| v != "0" && !v.is_empty())
+                .unwrap_or(opts.fix_bash);
+
+            let bash_interactive_path = if should_fix_bash {
+                tracing::debug!("Getting bashInteractive path");
+                match get_bash_interactive_path() {
+                    Ok(path) => Some(path),
+                    Err(e) => {
+                        tracing::warn!("Failed to get bashInteractive path: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let new_args = nix::transform_nix_shell(args, shell.path.as_str(), bash_interactive_path.as_deref());
             let prog = if opts.nom { "nom-shell" } else { "nix-shell" };
             let command =
                 shell_words::join(std::iter::once(prog).chain(new_args.iter().map(|s| s.as_str())));
@@ -143,6 +177,7 @@ fn main() -> miette::Result<()> {
                 %command,
                 "Launching nix-shell"
             );
+
             Err(process::Command::new(prog)
                 .args(new_args)
                 .env(NIX_SOURCED_VAR, "1")
@@ -152,7 +187,25 @@ fn main() -> miette::Result<()> {
         }
 
         Command::Nix { args } => {
-            let new_args = nix::transform_nix(args, shell.path.as_str());
+            // Check env var first (allows override), then fall back to flag
+            let should_fix_bash = std::env::var("NIX_YOUR_SHELL_FIX_BASH")
+                .map(|v| v != "0" && !v.is_empty())
+                .unwrap_or(opts.fix_bash);
+
+            let bash_interactive_path = if should_fix_bash {
+                tracing::debug!("Getting bashInteractive path");
+                match get_bash_interactive_path() {
+                    Ok(path) => Some(path),
+                    Err(e) => {
+                        tracing::warn!("Failed to get bashInteractive path: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let new_args = nix::transform_nix(args, shell.path.as_str(), bash_interactive_path.as_deref());
             let prog = if opts.nom
                 && new_args
                     .subcommand
@@ -167,6 +220,7 @@ fn main() -> miette::Result<()> {
                 std::iter::once(prog).chain(new_args.args.iter().map(|s| s.as_str())),
             );
             tracing::debug!(%command, "Launching nix");
+
             Err(process::Command::new(prog)
                 .args(new_args.args)
                 .env(NIX_SOURCED_VAR, "1")
@@ -217,4 +271,33 @@ fn executable_is_on_path(executable: &Utf8Path) -> miette::Result<bool> {
         .split(':')
         .map(Utf8Path::new)
         .any(|component| component == directory))
+}
+
+/// Get the path to bashInteractive's bin directory.
+///
+/// This evaluates `nixpkgs#bashInteractive.outPath` and appends `/bin`.
+fn get_bash_interactive_path() -> miette::Result<Utf8PathBuf> {
+    let output = std::process::Command::new("nix")
+        .args(["eval", "--raw", "nixpkgs#bashInteractive.outPath"])
+        .output()
+        .into_diagnostic()
+        .wrap_err("Failed to run `nix eval nixpkgs#bashInteractive.outPath`")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(miette!(
+            "nix eval failed with status {}: {}",
+            output.status,
+            stderr
+        ));
+    }
+
+    let out_path = String::from_utf8(output.stdout)
+        .into_diagnostic()
+        .wrap_err("nix eval output is not valid UTF-8")?;
+
+    let mut bin_path = Utf8PathBuf::from(out_path.trim());
+    bin_path.push("bin");
+
+    Ok(bin_path)
 }
