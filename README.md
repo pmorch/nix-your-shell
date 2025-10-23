@@ -59,6 +59,36 @@ NIX_YOUR_SHELL_FIX_BASH=0 nix develop  # disable
 NIX_YOUR_SHELL_FIX_BASH=1 nix develop  # enable
 ```
 
+### Optional: Persist $SHELL variable
+
+By default, `nix develop` sets `$SHELL` to point to bash, even when you're using
+a different shell like zsh or fish. This can cause issues when programs or scripts
+check `$SHELL` to determine which shell to use.
+
+To fix this, use the `--persist-shell` flag:
+
+```zsh
+if command -v nix-your-shell > /dev/null; then
+  nix-your-shell --persist-shell zsh | source /dev/stdin
+fi
+```
+
+This sets `$SHELL` to your actual shell path, preserving the value from your
+environment. The fix can be enabled or disabled per-invocation with:
+
+```sh
+NIX_YOUR_SHELL_PERSIST_SHELL=0 nix develop  # disable
+NIX_YOUR_SHELL_PERSIST_SHELL=1 nix develop  # enable
+```
+
+Both flags can be used together:
+
+```zsh
+if command -v nix-your-shell > /dev/null; then
+  nix-your-shell --fix-bash --persist-shell zsh | source /dev/stdin
+fi
+```
+
 ### Fish
 
 Add to your `~/.config/fish/config.fish`:

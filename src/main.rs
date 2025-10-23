@@ -61,6 +61,13 @@ pub struct Opts {
     #[arg(long)]
     fix_bash: bool,
 
+    /// Persist the shell by setting $SHELL to the user's actual shell in nix shells.
+    ///
+    /// This ensures that $SHELL points to the configured shell (e.g., zsh) rather than
+    /// the default bash from stdenv.
+    #[arg(long)]
+    persist_shell: bool,
+
     /// The shell to use for wrapped commands and the shell environment.
     /// This can be an executable name like `fish` or the path to an executable like
     /// `/opt/homebrew/bin/fish`.
@@ -141,6 +148,9 @@ fn main() -> miette::Result<()> {
                     if opts.fix_bash {
                         args.push("--fix-bash");
                     }
+                    if opts.persist_shell {
+                        args.push("--persist-shell");
+                    }
                     args
                 },
                 shell => shell.path.as_str(),
@@ -169,7 +179,19 @@ fn main() -> miette::Result<()> {
                 None
             };
 
-            let new_args = nix::transform_nix_shell(args, shell.path.as_str(), bash_interactive_path.as_deref());
+            // Check env var first (allows override), then fall back to flag
+            let should_persist_shell = std::env::var("NIX_YOUR_SHELL_PERSIST_SHELL")
+                .map(|v| v != "0" && !v.is_empty())
+                .unwrap_or(opts.persist_shell);
+
+            let persist_shell_path = if should_persist_shell {
+                // Use the current $SHELL if available, otherwise fall back to shell.path
+                std::env::var("SHELL").ok().or_else(|| Some(shell.path.as_str().to_string()))
+            } else {
+                None
+            };
+
+            let new_args = nix::transform_nix_shell(args, shell.path.as_str(), bash_interactive_path.as_deref(), persist_shell_path.as_deref());
             let prog = if opts.nom { "nom-shell" } else { "nix-shell" };
             let command =
                 shell_words::join(std::iter::once(prog).chain(new_args.iter().map(|s| s.as_str())));
@@ -205,7 +227,19 @@ fn main() -> miette::Result<()> {
                 None
             };
 
-            let new_args = nix::transform_nix(args, shell.path.as_str(), bash_interactive_path.as_deref());
+            // Check env var first (allows override), then fall back to flag
+            let should_persist_shell = std::env::var("NIX_YOUR_SHELL_PERSIST_SHELL")
+                .map(|v| v != "0" && !v.is_empty())
+                .unwrap_or(opts.persist_shell);
+
+            let persist_shell_path = if should_persist_shell {
+                // Use the current $SHELL if available, otherwise fall back to shell.path
+                std::env::var("SHELL").ok().or_else(|| Some(shell.path.as_str().to_string()))
+            } else {
+                None
+            };
+
+            let new_args = nix::transform_nix(args, shell.path.as_str(), bash_interactive_path.as_deref(), persist_shell_path.as_deref());
             let prog = if opts.nom
                 && new_args
                     .subcommand
